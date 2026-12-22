@@ -170,10 +170,20 @@ Ranked, by how little of it we control:
       with the assertion simply missing. A swapped-array mutant
       appeared to survive because of it. A missing assertion looks
       like a smaller number and nothing else.
-- [ ] Compare `-i`'s header counts against an independent reader
+- [x] Compare `-i`'s header counts against an independent reader
       why: the counts are printed and the suite never reads them. A swapped
       `isutcnt`/`isstdcnt` pair would pass everything today, because the two
       are equal in every file in tzdb.
+      done: `t/indicators.py` reads all six counts of both headers and
+      compares them by name with the `v1`/`v2` lines. The premise above had
+      gone stale: tzdata 2026f here has 66 zones with `isutcnt=0` and
+      `isstdcnt=typecnt`, which RFC 8536 allows. The check does not rely on
+      that, since the next tzdata could go back. It also writes one file with
+      every block's isut array dropped, and refuses to pass if no compared
+      file has the two counts unequal. Watched red twice: swapping the two
+      reads in `counts_read` and swapping the two printf arguments each gave
+      64 disagreements, and New_York alone plus the crafted file caught the
+      first.
 - [x] Assert the ASan target can fail, inside the suite
       why: `test-asan` is green, exactly how `inflate`'s ASan target
       looked while it could not fail. The exit-code collision is handled, but
