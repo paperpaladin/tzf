@@ -24,9 +24,11 @@ zic would be.
 Run: python3 t/indicators.py ./tzf FILE...
 """
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 HEADER = 44
 
@@ -73,6 +75,71 @@ def indicators(path):
     return std, ut
 
 
+NAMES = ("isutcnt", "isstdcnt", "leapcnt", "timecnt", "typecnt", "charcnt")
+
+
+def header_counts(path):
+    """{"v1": {...}, "v2": {...}} straight from the headers, v2 only when
+    the file has a second block. None for anything not TZif."""
+    try:
+        b = open(path, "rb").read()
+    except OSError:
+        return None
+    if len(b) < HEADER or b[:4] != b"TZif":
+        return None
+    c1 = counts(b, 0)
+    out = {"v1": dict(zip(NAMES, c1))}
+    if b[4] in (0x32, 0x33, 0x34):
+        off = HEADER + block_len(c1, 4)
+        if off + HEADER > len(b):
+            return None
+        out["v2"] = dict(zip(NAMES, counts(b, off)))
+    return out
+
+
+def counts_from_tzf(binary, path):
+    """The `v1 isutcnt=...` and `v2 ...` lines of `tzf -i`, by name, so a
+    reordering of the printf is not mistaken for a swap or hides one."""
+    r = subprocess.run([binary, "-i", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if f and f[0] in ("v1", "v2"):
+            out[f[0]] = {k: int(v) for k, v in
+                         (kv.split("=", 1) for kv in f[1:])}
+    return out
+
+
+def drop_isut(src, dst):
+    """Write a copy of src with every block's isut array removed and
+    isutcnt set to 0, which RFC 8536 3.1 allows ("isutcnt ... MUST either
+    be zero or equal to typecnt"). Every file in tzdb has isutcnt ==
+    isstdcnt, so without one like this a reader that swapped the two
+    counts agrees with everything. Returns False if src has no array to
+    drop."""
+    b = open(src, "rb").read()
+    out = bytearray()
+    off, tsz = 0, 4
+    while True:
+        c = list(counts(b, off))
+        if c[0] == 0:
+            return False
+        body_end = off + HEADER + block_len(c, tsz)
+        isut_at = body_end - c[0]
+        hdr = bytearray(b[off:off + HEADER])
+        struct.pack_into(">I", hdr, 20, 0)
+        out += hdr + b[off + HEADER:isut_at]
+        off = body_end
+        if tsz == 8 or b[4] == 0:
+            break
+        tsz = 8
+    out += b[off:]                      # the footer
+    open(dst, "wb").write(out)
+    return True
+
+
 def from_tzf(binary, path):
     r = subprocess.run([binary, "-i", path], capture_output=True, text=True)
     if r.returncode != 0:
@@ -92,7 +159,46 @@ def from_tzf(binary, path):
 def main():
     if len(sys.argv) < 3:
         sys.exit("usage: indicators.py TZF FILE...")
-    binary, files = sys.argv[1], sys.argv[2:]
+    binary, files = sys.argv[1], list(sys.argv[2:])
+
+    crafted = None
+    for path in files:
+        hc = header_counts(path) if not os.path.isdir(path) else None
+        if hc and "v2" in hc and hc["v2"]["isutcnt"] > 0:
+            crafted = os.path.join(tempfile.mkdtemp(prefix="tzf-isut."),
+                                   "no-isut")
+            if drop_isut(path, crafted):
+                files.append(crafted)
+                break
+            crafted = None
+
+    hchecked = hbad = unequal = 0
+    for path in files:
+        mine = header_counts(path) if not os.path.isdir(path) else None
+        if mine is None:
+            continue
+        theirs = counts_from_tzf(binary, path)
+        if theirs is None:
+            continue                    # refused: the main suite's business
+        hchecked += 1
+        if any(v["isutcnt"] != v["isstdcnt"] for v in mine.values()):
+            unequal += 1
+        if mine != theirs:
+            hbad += 1
+            if hbad <= 5:
+                print("  HEADER MISMATCH %s\n    independent %s\n    tzf"
+                      "         %s" % (path, mine, theirs))
+    if crafted:
+        shutil.rmtree(os.path.dirname(crafted))
+    if hchecked == 0:
+        print("  no header was compared")
+        return 1
+    if unequal == 0:
+        print("  no compared file has isutcnt != isstdcnt, so a swap of the"
+              " two would pass")
+        return 1
+    print("header counts: %d files, %d with isutcnt != isstdcnt, %d disagree"
+          % (hchecked, unequal, hbad))
 
     checked = bad = with_a_one = nonempty = 0
     for path in files:
@@ -133,7 +239,7 @@ def main():
 
     print("indicators: %d files, %d with the arrays present, %d with a set "
           "bit, %d disagree" % (checked, nonempty, with_a_one, bad))
-    return 1 if bad else 0
+    return 1 if bad or hbad else 0
 
 
 sys.exit(main())
